@@ -63,6 +63,8 @@ pub struct ChatMessage {
     pub text: String,
     /// Present when this message is a Twitch reply thread member.
     pub reply_parent: Option<ReplyParent>,
+    /// Twitch "Gigantify an Emote" power-up (msg-id=gigantified-emote-message).
+    pub gigantified: bool,
 }
 
 /// A new (or renewed) subscription. From USERNOTICE `sub`/`resub`.
@@ -124,6 +126,23 @@ pub struct RedeemEvent {
     pub user_input: String,
 }
 
+/// A cheer (bits) message. From IRC PRIVMSG carrying the `bits` tag.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheerEvent {
+    pub channel_login: String,
+    pub user_id: String,
+    pub user_login: String,
+    pub display_name: String,
+    /// Bits cheered.
+    pub bits: u64,
+    /// The cheer message text (may be empty).
+    pub text: String,
+    /// Twitch emote ranges inside `text` (UTF-16 offsets, end-exclusive).
+    /// Cheer messages are PRIVMSGs, so they can carry emotes; the widget
+    /// renders them gigantified (Twitch's 4x cheer emote size).
+    pub emotes: Vec<EmoteRef>,
+}
+
 /// An incoming raid. From USERNOTICE `raid`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RaidEvent {
@@ -155,6 +174,8 @@ pub enum Event {
     Raid(RaidEvent),
     /// A channel point reward redemption (PRIVMSG with custom-reward-id).
     Redeem(RedeemEvent),
+    /// A cheer (bits) message (PRIVMSG with bits tag).
+    Cheer(CheerEvent),
     /// A message was deleted by a moderator/streamer (IRC CLEARMSG).
     MessageDeleted(MessageDeleted),
     /// The whole chat was cleared (IRC CLEARCHAT, ChatCleared action).

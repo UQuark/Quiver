@@ -13,6 +13,11 @@ const EMOTE_CDN_V2 = "https://static-cdn.jtvnw.net/emoticons/v2/{id}/default/dar
 let badgeUrls = {}; // "set_id/version" -> image url
 let maxMessages = 30;
 let roleCss = {}; // badge set id -> css snippet for message rows
+let eventNames = {}; // event kind/reward -> display name
+let eventLayout = {}; // event kind -> "{token}" banner template
+// Cheer-message emote scale (Twitch gigantified emote = 4x). From theme.
+let gigantifyScale = 4;
+
 // provider tag -> {emote name -> url}; always fully populated, gating is
 // done client-side via emoteFlags so disabled providers STRIP tokens.
 let thirdParty = {};
@@ -174,6 +179,27 @@ function gifElement(g, alt) {
   return img;
 }
 
+// Build a Twitch emote <img>. `scale` > 1 adds the `gigantify` class; the
+// actual size comes from CSS (`calc(1.4em * var(--gigantify-scale))`), so
+// custom CSS can restyle it without fighting an inline height.
+// Animated (`emotesv2_*`) ids fall back to the static v1 path on error.
+function emoteMedia(r, alt, scale) {
+  const img = document.createElement("img");
+  img.className = scale > 1 ? "emote gigantify" : "emote";
+  const id = encodeURIComponent(r.id);
+  if (r.id.startsWith("emotesv2_")) {
+    img.src = EMOTE_CDN_V2.replace("{id}", id);
+    img.onerror = () => {
+      img.onerror = null;
+      img.src = EMOTE_CDN.replace("{id}", id);
+    };
+  } else {
+    img.src = EMOTE_CDN.replace("{id}", id);
+  }
+  img.alt = alt;
+  return img;
+}
+
 // Split text on emote AND gif ranges: plain slices as text nodes, ranges as
 // imgs (emotes) / gif media. Ranges are UTF-16 code-unit offsets (Twitch's
 // wire convention), end-exclusive — JS String.slice is UTF-16, so slicing
@@ -215,21 +241,7 @@ function renderText(m) {
     if (r.start > cursor) appendTokens(wrap, m.text.slice(cursor, r.start));
     if (r.kind === "emote") {
       if (emoteFlags.twitch) {
-        const img = document.createElement("img");
-        img.className = "emote";
-        const id = encodeURIComponent(r.id);
-        if (r.id.startsWith("emotesv2_")) {
-          // Animated variant; static v1 as fallback if v2 is unavailable.
-          img.src = EMOTE_CDN_V2.replace("{id}", id);
-          img.onerror = () => {
-            img.onerror = null;
-            img.src = EMOTE_CDN.replace("{id}", id);
-          };
-        } else {
-          img.src = EMOTE_CDN.replace("{id}", id);
-        }
-        img.alt = m.text.slice(r.start, r.end);
-        wrap.append(img);
+        wrap.append(emoteMedia(r, m.text.slice(r.start, r.end), m.gigantified ? gigantifyScale : 1));
       } else {
         // Twitch emotes disabled: the range is DROPPED entirely —
         // disabling a provider means its emotes Vanish from rendered
@@ -248,9 +260,32 @@ function renderText(m) {
   return wrap;
 }
 
+// Render a cheer message's text, turning its Twitch emote ranges into
+// GIGANTIFIED images (the whole point of a bits cheer). Third-party tokens
+// stay plain text: Twitch sends ranges only for its own emotes, and the
+// gigantify contract is first-party. Twitch-emote flag off = drop ranges.
+function renderCheerText(ev) {
+  const span = el("span", "event-text");
+  const text = ev.message || "";
+  const ranges = (ev.emotes || []).slice().sort((a, b) => a.start - b.start);
+  let cursor = 0;
+  for (const r of ranges) {
+    if (r.start < cursor || r.end > text.length) continue; // malformed/overlap
+    if (r.start > cursor) appendTokens(span, text.slice(cursor, r.start));
+    if (emoteFlags.twitch) {
+      span.append(emoteMedia(r, text.slice(r.start, r.end), gigantifyScale));
+    }
+    cursor = r.end;
+  }
+  if (cursor < text.length) appendTokens(span, text.slice(cursor));
+  return span;
+}
+
 function renderMessage(m) {
   const row = el("div", "msg");
   row.dataset.id = m.id;
+
+  if (m.gigantified) row.classList.add("gigantified"); // CSS hook
 
   // Per-role classes: one per configured badge id the sender carries.
   for (const b of m.badges || []) {
@@ -418,6 +453,10 @@ function applyMeta(meta) {
   // sheet — forgetting to store it here meant styles existed but no row
   // ever matched them.
   roleCss = meta.role_css || {};
+  if (meta.event_names) eventNames = meta.event_names;
+  else eventNames = {};
+  if (meta.event_layout) eventLayout = meta.event_layout;
+  else eventLayout = {};
   if (meta.theme) {
     if (meta.theme.font_size_px) chat.style.fontSize = `${meta.theme.font_size_px}px`;
     if (meta.theme.max_messages) maxMessages = meta.theme.max_messages;
@@ -426,6 +465,10 @@ function applyMeta(meta) {
     if (meta.theme.event_banner_secs !== undefined) {
       eventBannerMs = Number(meta.theme.event_banner_secs) * 1000;
     }
+    if (meta.theme.gigantify_scale) {
+      gigantifyScale = Number(meta.theme.gigantify_scale) || 1;
+    }
+    chat.style.setProperty("--gigantify-scale", String(gigantifyScale));
   }
   applyUserStyles(meta.role_css, meta.custom_css);
 }
@@ -473,12 +516,169 @@ const EVENT_STYLES = {
   mystery_gift: { icon: "🎁🎁", bg: "rgba(145,70,255,.22)", border: "#9146FF" },
   raid: { icon: "⚔", bg: "rgba(255,140,0,.22)", border: "#FF8C00" },
   redeem: { icon: "🏅", bg: "rgba(0,180,216,.22)", border: "#00B4D8" },
+  cheer: { icon: "💠", bg: "rgba(145,70,255,.20)", border: "#9146FF" },
   hype_train: { icon: "🚂", bg: "rgba(255,0,110,.22)", border: "#FF006E" },
   prediction: { icon: "📊", bg: "rgba(0,120,255,.18)", border: "#0078FF" },
   poll: { icon: "🗳️", bg: "rgba(0,200,120,.18)", border: "#00C878" },
   follow: { icon: "➕", bg: "rgba(0,255,180,.16)", border: "#00FFB4" },
 };
 let eventBannerMs = 8000;
+
+function hexToRgba(hex, alpha) {
+  if (!hex) return null;
+  let h = hex.trim();
+  if (h.startsWith("#")) h = h.slice(1);
+  if (h.length === 3) {
+    const r = h[0], g = h[1], b = h[2];
+    h = r + r + g + g + b + b;
+  }
+  const num = parseInt(h, 16);
+  if (isNaN(num)) return null;
+  const r = (num >> 16) & 0xff;
+  const g = (num >> 8) & 0xff;
+  const b = num & 0xff;
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+// Bits badge tier by amount (Twitch badge versions).
+function bitsTier(bits) {
+  const n = Number(bits) || 0;
+  if (n >= 10000) return 10000;
+  if (n >= 5000) return 5000;
+  if (n >= 1000) return 1000;
+  if (n >= 100) return 100;
+  return 1;
+}
+
+function imageIcon(url) {
+  const img = document.createElement("img");
+  img.className = "event-icon event-icon-img";
+  img.src = url;
+  img.alt = "";
+  return img;
+}
+
+// Chosen bits badge image from the badge map (already merged global +
+// channel in meta.badges); fall back to a text diamond.
+function bitsIcon(bits) {
+  const url = badgeUrls["bits/" + bitsTier(bits)];
+  return url ? imageIcon(url) : el("span", "event-icon", "💠");
+}
+
+// Built-in icon when no template is configured (or the template is empty).
+// Only real Twitch images are used; a reward without its own icon has no
+// leading icon (the channel coin is reserved for the `{points_icon}` token).
+function defaultEventIcon(ev, style) {
+  if (ev.reward_image) return imageIcon(ev.reward_image);
+  if (ev.kind === "cheer") return bitsIcon(ev.bits);
+  return el("span", "event-icon", style.icon);
+}
+
+// Fallback banner text, used only when the kind has no template.
+function eventText(ev) {
+  switch (ev.kind) {
+    case "sub":
+      return ev.is_resub
+        ? `${ev.display_name} resubbed (${ev.cumulative_months} mo${ev.streak_months ? `, ${ev.streak_months} streak` : ""})`
+        : `${ev.display_name} subscribed!`;
+    case "gift_sub":
+      return `${ev.gifter_display_name || "An anonymous gifter"} gifted a sub to ${ev.recipient_display_name}`;
+    case "mystery_gift":
+      return `${ev.gifter_display_name || "An anonymous gifter"} is gifting ${ev.mass_gift_count} subs!`;
+    case "raid":
+      return `${ev.from_display_name} raided with ${ev.viewers} viewers!`;
+    case "redeem": {
+      const reward = ev.reward_title || "a channel point reward";
+      return ev.user_input
+        ? `${ev.display_name} redeemed ${reward}: ${ev.user_input}`
+        : `${ev.display_name} redeemed ${reward}`;
+    }
+    case "cheer": {
+      const base = `${ev.display_name} cheered ${ev.bits} bits`;
+      return ev.message ? `${base}: ${ev.message}` : base;
+    }
+    case "hype_train": {
+      const top = (ev.top_display_names || []).slice(0, 3).join(", ");
+      return ev.phase === "end"
+        ? `Hype Train ended at level ${ev.level}!`
+        : `Hype Train level ${ev.level} — ${ev.total}/${ev.goal}${top ? ` · ${top}` : ""}`;
+    }
+    case "prediction":
+      return ev.phase === "end"
+        ? `Prediction resolved: ${ev.title} → ${ev.winning_outcome || "?"}`
+        : `${ev.phase === "lock" ? "Predictions locked" : "Prediction started"}: ${ev.title}`;
+    case "poll":
+      return ev.phase === "end"
+        ? `Poll ended: ${ev.title}`
+        : `${ev.phase === "lock" ? "Poll locked" : "Poll started"}: ${ev.title}`;
+    case "follow":
+      return `${ev.display_name} just followed!`;
+    default:
+      return "";
+  }
+}
+
+// One template token -> DOM node (or null to omit entirely). Only built-in
+// tokens become elements; all user-controlled values are plain text.
+function tokenNode(token, ev) {
+  switch (token) {
+    case "user":
+      return el("span", "event-text", ev.display_name || "");
+    case "reward":
+      return el("span", "event-text", ev.reward_title || "a channel point reward");
+    case "input":
+      return el("span", "event-text", ev.user_input || "");
+    case "message":
+      // Cheer messages can carry Twitch emote ranges — render them
+      // gigantified (the whole point of a bits cheer). Other kinds keep
+      // plain text as before.
+      return ev.kind === "cheer" ? renderCheerText(ev) : el("span", "event-text", ev.message || "");
+    case "input_clause":
+      return ev.user_input ? el("span", "event-text", `: ${ev.user_input}`) : null;
+    case "message_clause":
+      if (!ev.message) return null;
+      if (ev.kind !== "cheer") return el("span", "event-text", `: ${ev.message}`);
+      {
+        const frag = document.createDocumentFragment();
+        frag.append(document.createTextNode(": "));
+        frag.append(renderCheerText(ev));
+        return frag;
+      }
+    case "bits":
+      return el("span", "event-text", String(ev.bits ?? ""));
+    case "points_icon":
+      // Channel coin from Twitch (custom image, else the default orb).
+      // Rendered only when known; never a locally drawn substitute.
+      return ev.points_image ? imageIcon(ev.points_image) : null;
+    case "reward_icon":
+      // The reward's own Twitch icon; absent for default-icon rewards.
+      return ev.reward_image ? imageIcon(ev.reward_image) : null;
+    case "bits_icon":
+      return bitsIcon(ev.bits);
+    default:
+      // Unknown tokens are rejected server-side; keep a visible literal here
+      // so an unvalidated/legacy config still shows something.
+      return el("span", "event-text", `{${token}}`);
+  }
+}
+
+// Render a "{token}" template into a fragment. Literal characters become
+// TEXT nodes (never parsed as HTML); text tokens are plain text too, so a
+// crafted display name / reward title cannot inject markup.
+function renderTemplate(tpl, ev) {
+  const frag = document.createDocumentFragment();
+  const re = /\{([a-zA-Z_]+)\}/g;
+  let last = 0;
+  let m;
+  while ((m = re.exec(tpl)) !== null) {
+    if (m.index > last) frag.append(document.createTextNode(tpl.slice(last, m.index)));
+    const node = tokenNode(m[1], ev);
+    if (node) frag.append(node);
+    last = re.lastIndex;
+  }
+  if (last < tpl.length) frag.append(document.createTextNode(tpl.slice(last)));
+  return frag;
+}
 
 function showEvent(ev) {
   const style = EVENT_STYLES[ev.kind];
@@ -487,77 +687,54 @@ function showEvent(ev) {
   // happened. Kind-specific class (`.event-redeem`, …) is the CSS hook
   // for custom styling; inline bg/border stay as the default look.
   const banner = el("div", `event event-${ev.kind}`);
-  banner.style.background = style.bg;
-  banner.style.borderColor = style.border;
+  banner.style.background = ev.reward_color ? hexToRgba(ev.reward_color, 0.22) || style.bg : style.bg;
+  banner.style.setProperty('--event-bg', ev.reward_color || 'transparent');
+  banner.style.borderColor = ev.reward_color || style.border;
+  // Expose the Twitch reward colour as a custom property too, so custom CSS
+  // (border/shadow) can follow it. Inline wins over per-kind CSS defaults.
+  if (ev.reward_color) {
+    banner.style.setProperty('--event-border-color', ev.reward_color);
+  }
 
-  let text = "";
-  switch (ev.kind) {
-    case "sub":
-      text = ev.is_resub
-        ? `${ev.display_name} resubbed (${ev.cumulative_months} mo${ev.streak_months ? `, ${ev.streak_months} streak` : ""})`
-        : `${ev.display_name} subscribed!`;
-      if (ev.message) banner.title = ev.message;
-      break;
-    case "gift_sub":
-      text = `${ev.gifter_display_name || "An anonymous gifter"} gifted a sub to ${ev.recipient_display_name}`;
-      break;
-    case "mystery_gift":
-      text = `${ev.gifter_display_name || "An anonymous gifter"} is gifting ${ev.mass_gift_count} subs!`;
-      break;
-    case "raid":
-      text = `${ev.from_display_name} raided with ${ev.viewers} viewers!`;
-      break;
-    case "redeem": {
-      const reward = ev.reward_title || "a channel point reward";
-      text = ev.user_input
-        ? `${ev.display_name} redeemed ${reward}: ${ev.user_input}`
-        : `${ev.display_name} redeemed ${reward}`;
-      break;
-    }
-    case "hype_train": {
-      const top = (ev.top_display_names || []).slice(0, 3).join(", ");
-      text = ev.phase === "end"
-        ? `Hype Train ended at level ${ev.level}!`
-        : `Hype Train level ${ev.level} — ${ev.total}/${ev.goal}${top ? ` · ${top}` : ""}`;
-      break;
-    }
-    case "prediction":
-      text = ev.phase === "end"
-        ? `Prediction resolved: ${ev.title} → ${ev.winning_outcome || "?"}`
-        : `${ev.phase === "lock" ? "Predictions locked" : "Prediction started"}: ${ev.title}`;
-      break;
-    case "poll":
-      text = ev.phase === "end"
-        ? `Poll ended: ${ev.title}`
-        : `${ev.phase === "lock" ? "Poll locked" : "Poll started"}: ${ev.title}`;
-      break;
-    case "follow":
-      text = `${ev.display_name} just followed!`;
-      break;
-  }
-  // Icon: redeems (and any event carrying a reward image) show the REAL
-  // Twitch reward icon — the server coalesces the channel coin for
-  // default-icon rewards. The SVG coin is the last-resort fallback.
-  if (ev.reward_image) {
-    const icon = document.createElement("img");
-    icon.className = "event-icon event-icon-img";
-    icon.src = ev.reward_image;
-    icon.alt = "";
-    banner.append(icon);
-  } else if (ev.kind === "redeem") {
-    const icon = document.createElement("span");
-    icon.className = "event-icon";
-    // Channel-points coin: gold circle with the Twitch glitch.
-    icon.innerHTML =
-      '<svg viewBox="0 0 16 16" width="1.4em" height="1.4em" style="vertical-align:middle">' +
-      '<circle cx="8" cy="8" r="7.2" fill="#FABE2E" stroke="#9147FF" stroke-width="1.6"/>' +
-      '<path d="M11.4 5.2c-.5-.5-1.4-.9-3.4-.9-1.4 0-2.6.4-3.4.9L3.2 8l1.4 2.8c.8.5 2 .9 3.4.9s2.6-.4 3.4-.9L12.8 8l-1.4-2.8z" fill="#9147FF"/>' +
-      "</svg>";
-    banner.append(icon);
+  // The templated kinds (redeem/cheer) can opt out of the name pill via
+  // theme.event_layout.event_name; other kinds keep it.
+  const templated = ev.kind === "redeem" || ev.kind === "cheer";
+  const showName = templated ? eventLayout.event_name !== false : true;
+  let eventName = null;
+  if (ev.kind === "redeem" && ev.reward_id) {
+    eventName = eventNames["reward:" + ev.reward_id] || eventNames[ev.kind];
   } else {
-    banner.append(el("span", "event-icon", style.icon));
+    eventName = eventNames[ev.kind];
   }
-  banner.append(el("span", "event-text", text));
+  if (showName && eventName) {
+    banner.append(el("span", "event-name", eventName));
+  }
+  // Sub messages keep their text as a tooltip (title), as before.
+  if (ev.kind === "sub" && ev.message) banner.title = ev.message;
+
+  const body = el("div", "event-body");
+  const tpl = eventLayout[ev.kind];
+  if (typeof tpl === "string" && tpl.trim() !== "") {
+    // Config-driven structure: tokens substituted in order (icons and text
+    // interleave). See theme.event_layout in the config.
+    body.append(renderTemplate(tpl, ev));
+  } else {
+    // Built-in fallback: one leading icon + one text run. Cheer messages
+    // keep their emote ranges (gigantified) instead of flattening to text.
+    body.append(defaultEventIcon(ev, style));
+    if (ev.kind === "cheer" && (ev.emotes || []).length) {
+      const base = el(
+        "span",
+        "event-text",
+        `${ev.display_name} cheered ${ev.bits} bits${ev.message ? ": " : ""}`,
+      );
+      if (ev.message) base.append(renderCheerText(ev));
+      body.append(base);
+    } else {
+      body.append(el("span", "event-text", eventText(ev)));
+    }
+  }
+  banner.append(body);
 
   // In-flow: banners appear WHERE they happened (chronological bottom of
   // the stream), not pinned above everything.
