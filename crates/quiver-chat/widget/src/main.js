@@ -299,7 +299,7 @@ function trimTo(max) {
   // Count-cap is a SANITY layer: only .msg nodes count (event banners
   // are never trimmed here), newest message always kept. DOM-only —
   // backfill() would otherwise immediately put the same row back.
-  while (countMsgs() > max && dropOldestRow());
+  while (countMsgs() > max && dropOldestMsg());
 }
 
 function expire(ids) {
@@ -328,9 +328,9 @@ function removeMessage(id) {
 }
 
 // ---- height-based overflow management ----------------------------------
-// Layered on top of the count cap: prune mode removes oldest .msg nodes
-// until the container fits; scroll mode pins a scrollable chat bottom.
-// Guard rails: newest message never pruned, .event banners never pruned.
+// Layered on top of the count cap: prune mode removes oldest rows (.msg or
+// .event) until the container fits; scroll mode pins a scrollable chat bottom.
+// Guard rail: the newest row is never pruned.
 
 let overflowMode = "prune"; // from meta.theme
 const overflowWatch = new ResizeObserver(() => settleOverflow());
@@ -365,7 +365,10 @@ function rerender() {
   chat.replaceChildren(...history.map(renderMessage));
   // Banners are in-flow (appended chronologically, newest LAST), so
   // re-appending in collected DOM order preserves their positions.
-  for (const b of banners) chat.append(b);
+  for (const b of banners) {
+    chat.append(b);
+    watchHeight(b);
+  }
   // Settle SYNCHRONOUSLY: the archive holds rows that do not fit (they are
   // pruned below), so a deferred pass would paint one frame showing messages
   // the viewer had already scrolled past.
@@ -389,7 +392,7 @@ function countMsgs() {
 // alignment-independent, so pruning works either way.
 function chatOverflows() {
   if (chat.scrollHeight > chat.clientHeight + 1) return true;
-  const oldest = chat.querySelector(".msg");
+  const oldest = chat.firstElementChild;
   if (!oldest) return false;
   const containerTop = chat.getBoundingClientRect().top;
   return visualTop(oldest) < containerTop - 0.5;
@@ -406,21 +409,18 @@ function visualTop(msg) {
   return top;
 }
 
-// Drop the oldest RENDERED message from the DOM, leaving `history` alone.
+// Drop the oldest RENDERED row (.msg or .event) from the DOM, leaving `history` alone.
 //
 // DOM-only on purpose. `history` is the archive the visible window is
-// projected from, so a pruned row stays recoverable and backfill() slides it
+// projected from, so a pruned message stays recoverable and backfill() slides it
 // back in as soon as its slot is free (an expiry, a mod-delete, or a source
-// that grew). Event banners are never touched — prune the front, keep the
-// newest message.
+// that grew).
 function dropOldestRow() {
-  for (const child of chat.children) {
-    if (!child.classList.contains("msg")) continue;
-    unwatchHeight(child);
-    child.remove();
-    return true;
-  }
-  return false;
+  const first = chat.firstElementChild;
+  if (!first) return false;
+  unwatchHeight(first);
+  first.remove();
+  return true;
 }
 
 // Fill free space with the next-oldest archived messages, so the rendered
@@ -465,10 +465,10 @@ function settleOverflow() {
     return;
   }
 
-  // Prune mode: while content overflows AND more than one .msg exists,
-  // drop the oldest .msg (banners and the newest message survive).
+  // Prune mode: while content overflows AND more than one row exists,
+  // drop the oldest row (.msg or .event); the newest row always survives.
   let guard = 100; // bound the loop (safety against pathological heights)
-  while (chatOverflows() && countMsgs() > 1 && guard-- > 0) {
+  while (chatOverflows() && chat.children.length > 1 && guard-- > 0) {
     if (!dropOldestRow()) break;
   }
   // Pruning leaves free space; fill it from the archive.
@@ -628,13 +628,20 @@ function showEvent(ev) {
   // In-flow: banners appear WHERE they happened (chronological bottom of
   // the stream), not pinned above everything.
   chat.append(banner);
+  watchHeight(banner);
+  requestAnimationFrame(settleOverflow);
 
   // Auto-dismiss after the configured duration; `0` (theme) keeps them
   // in the flow until later messages push them out.
   if (eventBannerMs > 0) {
     setTimeout(() => {
+      if (!banner.isConnected) return;
       banner.classList.add("expiring");
-      setTimeout(() => banner.remove(), EXPIRE_FADE_MS);
+      setTimeout(() => {
+        unwatchHeight(banner);
+        banner.remove();
+        settleOverflow();
+      }, EXPIRE_FADE_MS);
     }, eventBannerMs);
   }
 }
